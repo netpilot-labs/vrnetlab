@@ -151,8 +151,11 @@ class VJUNOSSWITCH_vm(vrnetlab.VM):
         # silent spins restarted a VM that was still booting, every time
         # (golden-setup-vjunos-bench, 2026-10-28). Allow ~30 min of silence.
         if self.spins > 1800:
-            # too many spins with no result ->  give up
+            # too many spins with no result ->  give up. The next boot gets the
+            # full time too: a stale count stopped it after about 5 s, forever
+            self.spins = 0
             self.banner_seen = False
+            self.console_tail = b""
             self.stop()
             self.start()
             return
