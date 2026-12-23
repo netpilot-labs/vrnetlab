@@ -192,29 +192,51 @@ class ROS_vm(vrnetlab.VM):
         self.logger.info("applying bootstrap configuration")
         self.wait_write(f"/system identity set name={self.hostname}", wait="")
 
-        self.wait_write(
-            # Some RouterOS versions didn't detect interfaces quick enough to reliably accept an IP being assigned to ether1.
-            # ROS 6.45.9 was particularly bad for this. So, tell the router to wait for the interface to appear before trying to add the IP.
+        prompt = f"[admin@{self.hostname}] > "
+        # Some RouterOS versions didn't detect interfaces quick enough to reliably accept an IP being assigned to ether1.
+        # ROS 6.45.9 was particularly bad for this. So, tell the router to wait for the interface to appear before trying to add the IP.
+        address_cmd = (
             "{ :local ether1count [/interface ethernet find where name=ether1]; :while ([:len $ether1count] < 1)  do={ :set ether1count [/interface ethernet find where name=ether1]; } };"
-            + f"/ip address add interface=ether1 address={ROS_MGMT_ADDR}/{PREFIX_LENGTH}",
-            f"[admin@{self.hostname}] > ",
+            + f"/ip address add interface=ether1 address={ROS_MGMT_ADDR}/{PREFIX_LENGTH}"
         )
-        # Update admin account if username==admin and there is a password set
-        if self.username == "admin":
-            if self.password != "":
-                self.wait_write(
-                    f"/user set {self.username} password={self.password}",
-                    f"[admin@{self.hostname}] > ",
-                )
-        else:
+        if self.username != "admin":
             # Create new user if username != admin
-            self.wait_write(
-                f"/user add name={self.username} password={self.password} group=full",
-                f"[admin@{self.hostname}] > ",
-            )
+            user_cmd = f"/user add name={self.username} password={self.password} group=full"
+        elif self.password != "":
+            # Update admin account if username==admin and there is a password set
+            user_cmd = f"/user set {self.username} password={self.password}"
+        else:
+            user_cmd = None
 
-        self.wait_write("\r", f"[admin@{self.hostname}] > ")
+        # RouterOS reprints its prompt with every character it echoes, so seeing the
+        # prompt does not mean the previous line has run. Closing the console too early
+        # drops that line and leaves the router without a management address. Ask for
+        # the address and send the lines again until the router reports it.
+        attempt = 0
+        while True:
+            attempt += 1
+            self.wait_write(address_cmd, prompt, timeout=10)
+            if user_cmd:
+                self.wait_write(user_cmd, prompt, timeout=10)
+            if self.mgmt_address_set(prompt):
+                break
+            self.logger.warning(
+                f"management address not set after attempt #{attempt}, sending it again"
+            )
+        self.logger.info(f"management address set, attempt #{attempt}")
         self.logger.info("completed bootstrap configuration")
+
+    def mgmt_address_set(self, prompt):
+        """Ask the router whether ether1 has the management address"""
+        # the marker is split in the command, so its echo never matches the answer
+        self.wait_write(
+            ':put ("mgmt-address" . "-count-" . [:len [/ip address find where '
+            f'interface=ether1 address="{ROS_MGMT_ADDR}/{PREFIX_LENGTH}"]])',
+            prompt,
+            timeout=10,
+        )
+        _, match, _ = self.tn.expect([rb"mgmt-address-count-(\d)"], 30)
+        return bool(match) and match.group(1) != "0"
 
     def push_ftp_config(self):
         """Push the config file via"""
