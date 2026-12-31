@@ -1,6 +1,6 @@
 #!/bin/bash
 # Runs INSIDE BIG-IP. Merges the startup config, prints the device's own error when it is refused,
-# and always puts the access settings (management address, admin login, SSH) back afterwards.
+# and always puts the access settings (management address, admin and root login, SSH) back afterwards.
 # Safe to run again, e.g. once a license is active:
 #   bash: /shared/startup-config/apply.sh
 #   tmsh: run util bash -c /shared/startup-config/apply.sh
@@ -14,8 +14,11 @@ failed() { # BIG-IP messages are <8 hex digits>:<severity>:, severity 0-3 is an 
 }
 
 # "list" prints config syntax, so what we save here can be merged straight back.
+# It does not show root, whose password a config can change too.
+root=$(getent shadow root | cut -d: -f2)
 {
-  tmsh -q list sys global-settings mgmt-dhcp &&
+  [ -n "$root" ] && printf 'auth user root {\n    encrypted-password "%s"\n}\n' "$root" &&
+    tmsh -q list sys global-settings mgmt-dhcp &&
     tmsh -q list sys management-ip &&
     tmsh -q list sys management-route &&
     tmsh -q list auth source type &&
@@ -24,6 +27,7 @@ failed() { # BIG-IP messages are <8 hex digits>:<severity>:, severity 0-3 is an 
 } > "$D/access.scf" 2> "$D/access.err" || {
   echo "could not save the access settings, startup config not applied:"
   cat "$D/access.err"
+  rm -f "$D/access.scf"
   exit 3
 }
 mgmt=$(tmsh -q list sys management-ip one-line | awk '{print $3}')

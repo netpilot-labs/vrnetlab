@@ -27,6 +27,7 @@ echo "$*" >> "$STATE/calls"
 case "$*" in
   "-q list sys management-ip one-line") cat "$STATE/ips" ;;
   "-q list "*) [ -z "$LIST_FAILS" ] && echo "saved: $*" ;;
+  *"file "*access.scf) cp "$STATE/access.scf" "$STATE/merged-back" ;;
   *"file "*startup-config.cfg) echo "sys management-ip 9.9.9.9/24 { }" >> "$STATE/ips"; echo "$LOAD_OUT"; exit ${LOAD_RC:-0} ;;
 esac
 """
@@ -39,10 +40,13 @@ class ApplyScript(unittest.TestCase):
         (self.dir / "startup-config.cfg").write_text("net vlan v10 { }\n")
         (self.dir / "ips").write_text("sys management-ip 172.20.20.3/24 { }\n")
         (self.dir / "tmsh").write_text(FAKE_TMSH)
-        (self.dir / "tmsh").chmod(0o755)
+        (self.dir / "calls").touch()
+        (self.dir / "getent").write_text("#!/bin/bash\necho \"root:$ROOT_HASH:20000::::::\"\n")
+        for tool in ("tmsh", "getent"):
+            (self.dir / tool).chmod(0o755)
         res = subprocess.run(
             ["bash", str(DOCKER / "apply-startup-config.sh")],
-            env={"PATH": f"{self.dir}:/usr/bin:/bin", "STATE": str(self.dir), "STARTUP_DIR": str(self.dir), **env},
+            env={"PATH": f"{self.dir}:/usr/bin:/bin", "STATE": str(self.dir), "STARTUP_DIR": str(self.dir), "ROOT_HASH": "$6$ab$cd", **env},
             capture_output=True,
             text=True,
         )
@@ -55,6 +59,9 @@ class ApplyScript(unittest.TestCase):
         self.assertIn("-q delete sys management-ip 9.9.9.9/24", self.calls)
         self.assertNotIn("-q delete sys management-ip 172.20.20.3/24", self.calls)
         self.assertEqual(self.calls[-1], "-q save sys config")
+        back = (self.dir / "merged-back").read_text()
+        self.assertIn('auth user root {\n    encrypted-password "$6$ab$cd"\n}', back)
+        self.assertIn("saved: -q list auth user admin", back)
         self.assertFalse((self.dir / "access.scf").exists())
 
     def test_applied(self):
@@ -73,8 +80,9 @@ class ApplyScript(unittest.TestCase):
         self.assertEqual(self.run_script(LOAD_OUT="01071859:4: Warning generated").returncode, 0)
 
     def test_nothing_is_merged_when_access_cannot_be_saved(self):
-        self.assertEqual(self.run_script(LIST_FAILS="1").returncode, 3)
-        self.assertFalse([c for c in self.calls if "merge" in c])
+        for env in ({"LIST_FAILS": "1"}, {"ROOT_HASH": ""}):
+            self.assertEqual(self.run_script(**env).returncode, 3)
+            self.assertFalse([c for c in self.calls if "merge" in c])
 
 
 class Identity(unittest.TestCase):
@@ -93,7 +101,7 @@ class Identity(unittest.TestCase):
 
 
 class Console:
-    """Echoes the command like a tty, then prints each queued (rc, output)."""
+    """Echoes the command like a tty (twice, as BIG-IP's does), then prints each queued (rc, output)."""
 
     def __init__(self, *results):
         self.results, self.sent, self.buf = list(results), [], ""
@@ -101,7 +109,7 @@ class Console:
     def write(self, data):
         self.sent.append(data.decode())
         rc, out = self.results.pop(0)
-        self.buf = f"{data.decode()}\r{out}\r\n##RC:{rc}:\r\n[root@bigip] # "
+        self.buf = f"{data.decode()}\r[root@bigip] # {data.decode()}\r##OUT:\r\n{out}\r\n##RC:{rc}:\r\n[root@bigip] # "
 
     def expect(self, patterns, timeout=None):
         m = re.search(patterns[0].decode(), self.buf)
@@ -125,7 +133,7 @@ class ApplyFromLauncher(unittest.TestCase):
         vm = self.vm(con)
         with self.assertLogs("t", "ERROR") as logs:
             vm.apply_startup_config()
-        self.assertIn("(code 1): 01070356:3: Load balancing", logs.output[0])
+        self.assertTrue(logs.output[0].endswith("(code 1): 01070356:3: Load balancing feature not licensed."))
         vm.apply_startup_config()
         self.assertEqual(len(con.sent), 2)
 

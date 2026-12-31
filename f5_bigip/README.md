@@ -26,8 +26,9 @@ Put a file in BIG-IP config syntax there as `startup-config.cfg` before the depl
 
 - It is merged (`load sys config merge`) once per fresh disk, after the management address and passwords are set.
   A container restart does not merge it again.
-- BIG-IP's own error goes to `docker logs` as `STARTUP CONFIG REJECTED`; the node still becomes healthy.
-- Management address and route, admin login and SSH settings are saved before the merge and put back after it.
+- A refused config is refused whole: nothing in it is applied. BIG-IP's own error goes to `docker logs` as
+  `STARTUP CONFIG REJECTED`; the node still becomes healthy.
+- Management address and route, admin and root logins and SSH settings are saved before the merge and put back after it.
 - Without a license BIG-IP refuses pools, monitors and virtual servers. After activating one, run the merge again on
   the device: `/shared/startup-config/apply.sh` in bash, or `run util bash -c /shared/startup-config/apply.sh` in tmsh.
 

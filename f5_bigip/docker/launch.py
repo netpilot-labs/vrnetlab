@@ -129,7 +129,7 @@ def make_cidata_iso(
     default_user_data += textwrap.dedent(
         f"""\
               log "setting credentials and saving config"
-              tmsh modify auth user admin password {admin_password}
+              tmsh modify auth user admin password {admin_password} shell tmsh
               tmsh modify auth user root password {root_password}
               tmsh save sys config
         runcmd:
@@ -395,9 +395,10 @@ class F5BigIPVM(vrnetlab.VM):
                         f"tmsh -c 'create sys management-route default gateway {self.mgmt_gw_ipv4}'",
                     ]
                 )
-            # Align admin (GUI) password with root password to avoid first-login prompts
+            # Align admin (GUI) password with root password to avoid first-login prompts.
+            # Its shell is "none" by default, which refuses SSH.
             if self.admin_password:
-                cmds.append(f"tmsh -c 'modify auth user admin password {self.admin_password}'")
+                cmds.append(f"tmsh -c 'modify auth user admin password {self.admin_password} shell tmsh'")
             cmds.append("tmsh -c 'save sys config'")
 
             for cmd in cmds:
@@ -410,13 +411,13 @@ class F5BigIPVM(vrnetlab.VM):
 
     def _console_run(self, cmd, timeout):
         """Run a shell command on the console. Returns (exit code or None, output)."""
-        # the echoed command holds a literal $?, so only the output matches <digits>
-        self.tn.write((cmd + '; echo "##RC:$?:"\n').encode())
+        # both markers are written so that the echoed command does not match them, only the output does
+        self.tn.write(('echo "##"OUT:; ' + cmd + '; echo "##RC:$?:"\n').encode())
         idx, match, buf = self._expect(self.tn, [rb"##RC:(\d+):"], timeout)
         out = buf.decode(errors="ignore").replace("\r", "")
         if idx != 0:
             return None, out
-        return int(match.group(1)), out[: out.rfind("##RC:")].partition("\n")[2].strip()
+        return int(match.group(1)), out[: out.rfind("##RC:")].rpartition("##OUT:")[2].strip()
 
     def apply_startup_config(self):
         """Merge /config/startup-config.cfg once per disk, after management and passwords are set."""
@@ -561,4 +562,6 @@ if __name__ == "__main__":
         smp=args.smp,
         mgmt_passthrough=True,
     )
+    # a restarted container still holds the "running" of its previous boot
+    vr.update_health(1, "starting")
     vr.start()
