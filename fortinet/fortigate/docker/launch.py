@@ -15,6 +15,14 @@ import vrnetlab
 
 
 STARTUP_CONFIG_FILE = "/config/startup-config.cfg"
+# not .qcow2: find_disk_image would take it for the system disk after a restart
+LOG_DISK = "/logs.img"
+# both describe the system disk next to them and are gone with the container on a redeploy
+PASSWORD_SET = "/password.set"
+CONFIGURED = "/configured"
+# FortiOS locks the admin out for a minute after three refused logins
+MAX_REFUSED_LOGINS = 2
+LOGIN_RETRY_SECONDS = 20
 
 
 def handle_SIGCHLD(_unused_signal, _unused_frame):
@@ -44,14 +52,11 @@ logging.Logger.trace = trace
 
 class FortiOS_vm(vrnetlab.VM):
     def __init__(self, hostname, username, password, conn_mode):
-        for e in os.listdir("."):
-            if re.search(".qcow2$", e):
-                disk_image = "./" + e
         # call parents __init__ function here
         super(FortiOS_vm, self).__init__(
             username,
             password,
-            disk_image=disk_image,
+            disk_image=vrnetlab.find_disk_image("/"),
             ram=2048,
             driveif="virtio",
             # fortios fails to respond to network requests if the pci bus is setup :D
@@ -65,22 +70,22 @@ class FortiOS_vm(vrnetlab.VM):
         self.qemu_args.extend(["-uuid", os.getenv("FORTIGATE_UUID") or str(uuid.uuid4())])
         self.spins = 0
         self.running = None
+        self.password_sent = False
+        self.refused_logins = 0
         # FGFM, so that a FortiManager can add the FortiGate by its address
         self.mgmt_tcp_ports = [*self.mgmt_tcp_ports, 541]
         self.lab_has_fortimanager = lab_fgfm.listen()
         self.fgfm_ready = False
         self.fgfm_next_try = 0
 
-        # set up the extra empty disk image
-        # for fortigate logs
-        vrnetlab.run_command(
-            ["qemu-img", "create", "-f", "qcow2", "empty.qcow2", "30G"]
-        )
+        # the extra disk for fortigate logs; a new one makes FortiOS format it and reboot
+        if not os.path.exists(LOG_DISK):
+            vrnetlab.run_command(["qemu-img", "create", "-f", "qcow2", LOG_DISK, "30G"])
 
         self.qemu_args.extend(
             [
                 "-drive",
-                "if=virtio,format=qcow2,file=empty.qcow2,index=1",
+                f"if=virtio,format=qcow2,file={LOG_DISK},index=1",
             ]
         )
 
@@ -103,14 +108,14 @@ class FortiOS_vm(vrnetlab.VM):
         # because "Password:" is a substring of "New Password:" and "Confirm Password:"
         # Prompt patterns:
         #   0: login: - initial login prompt
-        #   1: FortiGate-VM64-KVM # - CLI prompt (bootstrap complete)
+        #   1: "<hostname> # " - CLI prompt (login complete)
         #   2: New Password: - first-boot password change prompt (must be before Password:)
         #   3: Confirm Password: - password confirmation prompt (must be before Password:)
         #   4: Password: - password prompt during login (last to avoid substring match)
         (ridx, match, res) = self.tn.expect(
             [
                 b"login:",
-                b"FortiGate-VM64-KVM #",
+                rb"(?m)^\r?[\w.~-]+ # ",
                 b"New Password:",
                 b"Confirm Password:",
                 b"Password:",
@@ -119,22 +124,26 @@ class FortiOS_vm(vrnetlab.VM):
         )
         if match:  # got a match!
             if ridx == 0:  # matched login prompt
+                if self.password_sent and os.path.exists(CONFIGURED):
+                    self.login_refused()
+                    return
                 self.logger.info("matched login prompt, sending username")
                 self.wait_write(self.username, wait=None)
 
-            elif ridx == 1:  # matched CLI prompt - bootstrap complete
-                self.logger.info("matched CLI prompt, configuring hostname")
-                self.wait_write("config system global", wait=None)
-                hostname_command = "set hostname " + self.hostname
-                self.wait_write(hostname_command, wait="global")
-                self.wait_write("end", wait=hostname_command)
-                # Apply startup config if it exists
-                self.startup_config()
-                self.running = True
-                self.tn.close()
-                self.work_fgfm()
-                startup_time = datetime.datetime.now() - self.start_time
-                self.logger.info(f"Startup complete in {startup_time}")
+            elif ridx == 1:  # matched CLI prompt - logged in
+                # once per system disk: after a restart it holds the config,
+                # and what the user changed since
+                if not os.path.exists(CONFIGURED):
+                    self.logger.info("matched CLI prompt, configuring hostname")
+                    self.wait_write("config system global", wait=None)
+                    hostname_command = "set hostname " + self.hostname
+                    self.wait_write(hostname_command, wait="global")
+                    self.wait_write("end", wait=hostname_command)
+                    # Apply startup config if it exists
+                    self.startup_config()
+                    with open(CONFIGURED, "w"):
+                        pass
+                self.startup_complete()
                 return
 
             elif ridx == 2:  # New Password prompt - FortiOS 7.6.5+ first boot
@@ -144,11 +153,15 @@ class FortiOS_vm(vrnetlab.VM):
             elif ridx == 3:  # Confirm Password prompt
                 self.logger.info("matched Confirm Password prompt")
                 self.wait_write(self.password, wait=None)
+                with open(PASSWORD_SET, "w"):
+                    pass
 
-            elif ridx == 4:  # Password prompt - send empty for first boot
+            elif ridx == 4:  # Password prompt - empty until one was set
                 self.logger.info("matched Password prompt")
-                # For first boot, admin has no password - send empty
-                self.wait_write("", wait=None)
+                self.wait_write(
+                    self.password if os.path.exists(PASSWORD_SET) else "", wait=None
+                )
+                self.password_sent = True
 
         else:
             # no match, if we saw some output from the router it's probably
@@ -230,6 +243,32 @@ class FortiOS_vm(vrnetlab.VM):
                 self.cli(line)
         self.logger.info(f"FortiManager can manage this FortiGate ({serial[1]})")
         return True
+
+    def startup_complete(self):
+        self.running = True
+        self.tn.close()
+        self.work_fgfm()
+        startup_time = datetime.datetime.now() - self.start_time
+        self.logger.info(f"Startup complete in {startup_time}")
+
+    def login_refused(self):
+        """A restarted FortiGate is up when it asks for a login, also when the
+        admin password was changed since (by the user or by a full startup
+        config): try once more, then report it running."""
+        self.password_sent = False
+        self.refused_logins += 1
+        if self.refused_logins < MAX_REFUSED_LOGINS:
+            self.logger.info(f"Login refused, trying again in {LOGIN_RETRY_SECONDS} seconds")
+            time.sleep(LOGIN_RETRY_SECONDS)
+            self.tn.read_very_eager()
+            self.wait_write("", wait=None)  # for a new login prompt
+            return
+        self.logger.warning(
+            "The console refused the admin login; its password was changed since the first boot"
+        )
+        # one more refused login would lock the admin out
+        self.fgfm_next_try = time.time() + 120
+        self.startup_complete()
 
     def startup_config(self):
         """Load user config from /config/startup-config.cfg.
@@ -498,4 +537,6 @@ if __name__ == "__main__":
     vr = FortiOS(
         args.hostname, args.username, args.password, conn_mode=args.connection_mode
     )
+    # a restarted container still holds the "running" of its previous boot
+    vr.update_health(1, "starting")
     vr.start()

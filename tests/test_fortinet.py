@@ -139,6 +139,103 @@ class FortiGate(unittest.TestCase):
         self.work(vm).assert_not_called()
 
 
+class FortiGateConsole(FakeConsole):
+    """A FortiGate with `password`; it asks for a new one when the password is empty."""
+
+    def __init__(self, password, hostname):
+        self.password, self.hostname = password, hostname
+        self.state, self.sent, self.buf = "login", [], f"\r\n{hostname} login: ".encode()
+
+    def write(self, data):
+        for line in data.decode().split("\r")[:-1]:
+            self.sent.append(line)
+            self.buf += line.encode() + self.answer(line).encode()
+
+    def answer(self, line):
+        login, cli = f"\r\n{self.hostname} login: ", f"\r\nWelcome!\r\n\r\n{self.hostname} # "
+        if self.state == "login" and line:
+            self.state = "password"
+            return "\r\nPassword: "
+        if self.state == "password":
+            if line != self.password:
+                self.state = "login"
+                return "\r\nLogin incorrect\r\n" + login
+            self.state = "cli" if line else "new"
+            return cli if line else "\r\nYou are forced to change your password.\r\nNew Password:"
+        if self.state == "new":
+            self.password, self.state = line, "confirm"
+            return "\r\nConfirm Password:"
+        if self.state == "confirm":
+            self.state = "cli"
+            return cli
+        return login if self.state == "login" else f"\r\n{self.hostname} # "
+
+    def read_until(self, _text):
+        return self.read_very_eager()
+
+
+class FortiGateBoot(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        for name in ("PASSWORD_SET", "CONFIGURED", "LOG_DISK", "STARTUP_CONFIG_FILE"):
+            self.patch(fgt, name, str(pathlib.Path(self.dir.name, name)))
+        self.patch(fgt.time, "sleep", mock.Mock())
+        pathlib.Path(fgt.STARTUP_CONFIG_FILE).write_text("config system dns\nend\n")
+
+    def patch(self, obj, name, value):
+        patch = mock.patch.object(obj, name, value)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def boot(self, console):
+        """One start of the container, until the node is running."""
+        def init(vm, username, password, **_kwargs):
+            vm.__dict__.update(username=username, password=password, use_scrapli=False, qemu_args=[], num=0)
+            vm.logger, vm.start_time, vm.qm = mock.MagicMock(), fgt.datetime.datetime.now(), None
+            vm.mgmt_tcp_ports = []
+
+        def run(cmd, **_kwargs):
+            self.disks_created.append(cmd[-2])
+            pathlib.Path(cmd[-2]).touch()
+
+        self.disks_created = []
+        with mock.patch.object(fgt.vrnetlab.VM, "__init__", init), mock.patch.object(
+            fgt.vrnetlab, "run_command", run
+        ), mock.patch.object(fgt.vrnetlab, "find_disk_image", return_value="/fortios-v7.qcow2"), mock.patch.object(
+            fgt.lab_fgfm, "listen", threading.Event
+        ):
+            vm = fgt.FortiOS_vm("fw1", "admin", "New!12345", "tc")
+        vm.tn = console
+        for _ in range(60):
+            vm.bootstrap_spin()
+            if vm.running:
+                return vm
+        self.fail(f"never running, sent {console.sent}")
+
+    def test_the_first_boot_sets_the_password_and_applies_the_startup_config(self):
+        console = FortiGateConsole("", "FortiGate-VM64-KVM")
+        self.boot(console)
+        self.assertEqual(console.sent[:4], ["admin", "", "New!12345", "New!12345"])
+        self.assertIn("set hostname fw1", console.sent)
+        self.assertIn("config system dns", console.sent)
+        self.assertEqual(self.disks_created, [fgt.LOG_DISK])
+
+    def test_a_restart_logs_in_with_the_password_and_changes_nothing(self):
+        self.boot(FortiGateConsole("", "FortiGate-VM64-KVM"))
+        console = FortiGateConsole("New!12345", "renamed-by-the-user")
+        self.boot(console)
+        self.assertEqual(console.sent, ["admin", "New!12345"])
+        self.assertEqual(self.disks_created, [])
+
+    def test_a_restart_after_the_user_changed_the_password_ends_running(self):
+        self.boot(FortiGateConsole("", "FortiGate-VM64-KVM"))
+        console = FortiGateConsole("Users!Own1", "fw1")
+        vm = self.boot(console)
+        self.assertEqual(console.sent.count("New!12345"), fgt.MAX_REFUSED_LOGINS)
+        vm.logger.warning.assert_called_once()
+
+
 class FortiManager(unittest.TestCase):
     def vm(self, replies, prompt="fmg # "):
         self.dir = tempfile.TemporaryDirectory()
