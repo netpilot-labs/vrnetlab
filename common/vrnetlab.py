@@ -117,13 +117,25 @@ def find_disk_image(directory: str = "/") -> str:
     return candidates[0]
 
 
+# how much of the console's last output is kept to find a prompt cut by a read
+CONSOLE_TAIL = 1024
+
+
+def search_new(patterns, tail, new):
+    """The first pattern found in tail + new that needs text from `new` (the
+    tail alone was already judged), as (index, match), or (-1, None)."""
+    for i, pattern in enumerate(patterns):
+        for match in re.finditer(pattern, tail + new):
+            if match.end() > len(tail):
+                return i, match
+    return -1, None
+
+
 class Console(telnetlib.Telnet):
     """The serial console. Telnet.expect() drops what it read when its timeout
     ends, so a prompt that arrives in two pieces ("log" | "in: ") was never
     matched and the launcher restarted a healthy VM. This one also matches
     across the last read and the new one."""
-
-    TAIL = 1024
 
     def __init__(self, *args, **kwargs):
         self.unmatched = b""
@@ -136,17 +148,32 @@ class Console(telnetlib.Telnet):
             return idx, match, new
 
         text = tail + new
-        for i, pattern in enumerate(list):
-            for m in re.finditer(pattern, text):
-                # text of an earlier read alone was already judged
-                if m.end() > len(tail):
-                    # as Telnet does: what follows the match stays readable
-                    self.cookedq = text[m.end() :] + self.cookedq
-                    return i, m, text[len(tail) : m.end()]
+        i, m = search_new(list, tail, new)
+        if m:
+            # as Telnet does: what follows the match stays readable
+            self.cookedq = text[m.end() :] + self.cookedq
+            return i, m, text[len(tail) : m.end()]
 
-        self.unmatched = text[-self.TAIL :]
+        self.unmatched = text[-CONSOLE_TAIL:]
         # only the new text: callers count silence by an empty read
         return idx, match, new
+
+
+def open_scrapli(port):
+    """Connect a scrapli driver to a qemu port. Every start gets a new one:
+    a driver opened again keeps the dead connection's end-of-file mark."""
+    driver = Driver(
+        host="127.0.0.1",
+        port=port,
+        auth_bypass=True,
+        auth_strict_key=False,
+        transport="telnet",
+        timeout_socket=3600,
+        timeout_transport=3600,
+        timeout_ops=3600,
+    )
+    driver.open()
+    return driver
 
 
 class VM:
@@ -203,38 +230,6 @@ class VM:
         
         scrapli_log_level = logging.DEBUG if os.getenv("DEBUG_SCRAPLI", "false").lower() == "true" else logging.INFO
         self.scrapli_logger.setLevel(scrapli_log_level)
-        
-        
-
-        # configure scrapli
-        if self.use_scrapli:
-            # init scrapli_tn -- main telnet device
-            scrapli_tn_dev = {
-                "host": "127.0.0.1",
-                "port": 5000 + num,
-                "auth_bypass": True,
-                "auth_strict_key": False,
-                "transport": "telnet",
-                "timeout_socket": 3600,
-                "timeout_transport": 3600,
-                "timeout_ops": 3600,
-            }
-
-            self.scrapli_tn = Driver(**scrapli_tn_dev)
-
-            # init scrapli_qm_dev -- qemu monitor device
-            scrapli_qm_dev = {
-                "host": "127.0.0.1",
-                "port": 4000 + num,
-                "auth_bypass": True,
-                "auth_strict_key": False,
-                "transport": "telnet",
-                "timeout_socket": 3600,
-                "timeout_transport": 3600,
-                "timeout_ops": 3600,
-            }
-
-            self.scrapli_qm = Driver(**scrapli_qm_dev)
 
         # username / password to configure
         self.username = username
@@ -500,7 +495,7 @@ class VM:
         for i in range(1, MAX_RETRIES + 1):
             try:
                 if self.use_scrapli:
-                    self.scrapli_qm.open()
+                    self.scrapli_qm = open_scrapli(4000 + self.num)
                 else:
                     self.qm = telnetlib.Telnet("127.0.0.1", 4000 + self.num)
                 break
@@ -521,7 +516,8 @@ class VM:
         for i in range(1, MAX_RETRIES + 1):
             try:
                 if self.use_scrapli:
-                    self.scrapli_tn.open()
+                    self.scrapli_tn = open_scrapli(5000 + self.num)
+                    self.unmatched = b""
                 else:
                     self.tn = Console("127.0.0.1", 5000 + self.num)
                 break
@@ -1030,32 +1026,53 @@ class VM:
         self.logger.info(f"Writing to console: '{cmd}'")
         self.scrapli_tn.channel.write(f"{cmd}\r")
 
-    def con_expect(self, regex_list, timeout=None):
+    def con_read(self, timeout):
+        """Read what the console sends within `timeout` seconds, b"" if silent.
+
+        channel.read() alone waits for data up to timeout_transport, an hour.
+        The limit sits on the socket, not in a select() before the read: a read
+        that gets only telnet negotiation goes back to waiting for text.
+        """
+        sock = self.scrapli_tn.transport.socket.sock
+        old_timeout = sock.gettimeout()
+        sock.settimeout(timeout)
+        try:
+            return self.scrapli_tn.channel.read()
+        except TimeoutError:
+            return b""
+        finally:
+            sock.settimeout(old_timeout)
+
+    def con_expect(self, regex_list, timeout=1):
         """
         Implements telnetlib expect() functionality, for usage with scrapli driver.
         Wait for something on the console.
 
-        Takes list of byte strings and an optional timeout (block) time (float) as arguments.
+        Takes list of byte strings and a timeout (float), which a silent console
+        ends too: launchers count silence by an empty buffer.
 
         Returns tuple of:
         - index of matched object from regex.
         - match object.
-        - buffer of cosole read until match, or function exit.
+        - buffer of console read until match, or function exit.
         """
 
         buf = b""
+        t_end = time.time() + timeout
 
-        if timeout:
-            t_end = time.time() + timeout
-            while time.time() < t_end:
-                buf += self.scrapli_tn.channel.read()
-        else:
-            buf = self.scrapli_tn.channel.read()
-
-        for i, obj in enumerate(regex_list):
-            match = re.search(obj.decode(), buf.decode())
-            if match:
-                return i, match, buf
+        while (left := t_end - time.time()) > 0:
+            new = self.con_read(left)
+            if not new:
+                time.sleep(0.1)  # a closed console returns at once
+                continue
+            buf += new
+            # the new text alone first: a pattern can be anchored to its start
+            for tail in (b"", self.unmatched):
+                i, match = search_new(regex_list, tail, new)
+                if match:
+                    self.unmatched = b""
+                    return i, match, buf
+            self.unmatched = (self.unmatched + new)[-CONSOLE_TAIL:]
 
         return -1, None, buf
 

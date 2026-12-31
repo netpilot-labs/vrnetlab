@@ -36,7 +36,10 @@ def serve(test, parts):
     test.addCleanup(done.set)
 
     def run():
-        client, _ = server.accept()
+        try:
+            client, _ = server.accept()
+        except OSError:  # the test ended without a connection
+            return
         with client:
             for delay, data in parts:
                 time.sleep(delay)
@@ -47,14 +50,34 @@ def serve(test, parts):
     return server.getsockname()[1]
 
 
-def booted_vm(test, cls, parts):
+def scrapli_vm(test, parts):
+    """The n9kv launcher's VM on scrapli, its console connected by the real start()."""
+    launch = load("cisco/n9kv/docker/launch.py")
+    ports = {4000: serve(test, []), 5000: serve(test, parts)}
+    connect = vrnetlab.Driver.open
+
+    def to_fake(driver):
+        args = driver.transport._base_transport_args
+        args.port = ports.get(args.port, args.port)
+        connect(driver)
+
+    patch = mock.patch.object(vrnetlab.Driver, "open", to_fake)
+    patch.start()
+    test.addCleanup(patch.stop)
+    vm = booted_vm(test, launch.N9KV_vm, [], use_scrapli=True)
+    vm.apply_config = lambda: None
+    vm.password = "admin"
+    return vm
+
+
+def booted_vm(test, cls, parts, use_scrapli=False):
     """A launcher VM whose console is `parts`, connected by the real start()."""
     port = serve(test, parts)
     vm = object.__new__(cls)
     vm.__dict__.update(
         logger=logging.getLogger("test"), num=0, _smp="1", _ram=1, username="admin", qemu_args=[], uuid=None,
         fake_start_date=None, smbios=[], provision_pci_bus=False, insuffucient_nics=False,
-        mgmt_passthrough=False, use_scrapli=False, running=False, spins=0,
+        mgmt_passthrough=False, use_scrapli=use_scrapli, running=False, spins=0,
         credentials=[["admin", "admin"]], banner_seen=False, console_since_banner=b"",
         amnesiac_retried=False,
     )
@@ -74,7 +97,8 @@ def booted_vm(test, cls, parts):
         vrnetlab.telnetlib.socket, "create_connection", connect
     ):
         vm.start()
-    test.addCleanup(vm.tn.close)
+        vm.p = mock.MagicMock()
+    test.addCleanup(vm.scrapli_tn.close if use_scrapli else vm.tn.close)
     return vm
 
 
@@ -116,6 +140,44 @@ class Launchers(unittest.TestCase):
             vm.p = mock.MagicMock()
             vm.bootstrap_spin()
         self.assertEqual(vm.spins, 0)
+
+
+class ScrapliLaunchers(unittest.TestCase):
+    def spin(self, vm):
+        """One pass, in a thread: before the fix a silent console blocked it."""
+        thread = threading.Thread(target=vm.bootstrap_spin, daemon=True)
+        thread.start()
+        thread.join(5)
+        self.assertFalse(thread.is_alive(), "the console read blocks")
+
+    def test_a_silent_console_is_counted_and_restarted(self):
+        # qemu opens with telnet negotiation (IAC WILL ECHO, ...), then nothing
+        for parts in ([], [(0, b"\xff\xfb\x01\xff\xfb\x03")], [(0, b"loader\r\n")]):
+            with self.subTest(parts=parts):
+                vm = scrapli_vm(self, parts)
+                for _ in range(3):
+                    self.spin(vm)
+                self.assertGreaterEqual(vm.spins, 2)
+                vm.spins, first = 301, vm.scrapli_tn
+                with mock.patch.object(vrnetlab.subprocess, "Popen"):
+                    vm.bootstrap_spin()
+                self.assertEqual(vm.spins, 0)
+                self.assertIsNot(vm.scrapli_tn, first)
+
+    def test_a_prompt_whole_or_cut_by_the_read_is_found(self):
+        for parts in ([(0.3, PROMPT)], [(0.3, PROMPT[:-5]), (1.2, PROMPT[-5:])]):
+            with self.subTest(parts=len(parts)):
+                vm = scrapli_vm(self, parts)
+                for _ in range(5):
+                    self.spin(vm)
+                    if vm.running:
+                        break
+                self.assertTrue(vm.running)
+
+    def test_a_pattern_anchored_to_the_start_of_a_read_is_found(self):
+        vm = scrapli_vm(self, [(0, b"some boot text\r\n"), (0.4, b"A:sr1# ")])
+        idx, match, text = vm.con_expect([b"^[^ ]+#"], 2)
+        self.assertEqual((idx, match.group(), text), (0, b"A:sr1#", b"some boot text\nA:sr1# "))
 
 
 class ConsoleExpect(unittest.TestCase):
