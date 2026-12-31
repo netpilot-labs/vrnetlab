@@ -1,0 +1,148 @@
+"""python3 -m unittest f5_bigip/test_f5_bigip.py  (no image, no device: tmsh and the console are faked)"""
+
+import importlib.util
+import logging
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+DOCKER = Path(__file__).resolve().parent / "docker"
+sys.modules.setdefault("vrnetlab", types.SimpleNamespace(VM=object, VR=object))
+spec = importlib.util.spec_from_file_location("f5_launch", DOCKER / "launch.py")
+launch = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(launch)
+# launch.py reaps every child itself, which would turn each exit code read here into 0
+signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+
+# prints config for list, fails or succeeds on load as told, records every call
+FAKE_TMSH = """#!/bin/bash
+echo "$*" >> "$STATE/calls"
+case "$*" in
+  "-q list sys management-ip one-line") cat "$STATE/ips" ;;
+  "-q list "*) [ -z "$LIST_FAILS" ] && echo "saved: $*" ;;
+  *"file "*startup-config.cfg) echo "sys management-ip 9.9.9.9/24 { }" >> "$STATE/ips"; echo "$LOAD_OUT"; exit ${LOAD_RC:-0} ;;
+esac
+"""
+
+
+class ApplyScript(unittest.TestCase):
+    def run_script(self, **env):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(subprocess.run, ["rm", "-rf", str(self.dir)])
+        (self.dir / "startup-config.cfg").write_text("net vlan v10 { }\n")
+        (self.dir / "ips").write_text("sys management-ip 172.20.20.3/24 { }\n")
+        (self.dir / "tmsh").write_text(FAKE_TMSH)
+        (self.dir / "tmsh").chmod(0o755)
+        res = subprocess.run(
+            ["bash", str(DOCKER / "apply-startup-config.sh")],
+            env={"PATH": f"{self.dir}:/usr/bin:/bin", "STATE": str(self.dir), "STARTUP_DIR": str(self.dir), **env},
+            capture_output=True,
+            text=True,
+        )
+        self.calls = (self.dir / "calls").read_text().splitlines()
+        return res
+
+    def assert_access_restored(self):
+        merges = [c.rsplit("/", 1)[1] for c in self.calls if "merge file" in c]
+        self.assertEqual(merges, ["startup-config.cfg", "access.scf"])
+        self.assertIn("-q delete sys management-ip 9.9.9.9/24", self.calls)
+        self.assertNotIn("-q delete sys management-ip 172.20.20.3/24", self.calls)
+        self.assertEqual(self.calls[-1], "-q save sys config")
+        self.assertFalse((self.dir / "access.scf").exists())
+
+    def test_applied(self):
+        self.assertEqual(self.run_script().returncode, 0)
+        self.assert_access_restored()
+
+    def test_device_error_is_reported_and_access_restored(self):
+        msg = "01070356:3: Load balancing feature not licensed."
+        for rc in ("1", "0"):
+            res = self.run_script(LOAD_OUT=msg, LOAD_RC=rc)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn(msg, res.stdout)
+            self.assert_access_restored()
+
+    def test_warning_is_not_a_failure(self):
+        self.assertEqual(self.run_script(LOAD_OUT="01071859:4: Warning generated").returncode, 0)
+
+    def test_nothing_is_merged_when_access_cannot_be_saved(self):
+        self.assertEqual(self.run_script(LIST_FAILS="1").returncode, 3)
+        self.assertFalse([c for c in self.calls if "merge" in c])
+
+
+class Identity(unittest.TestCase):
+    def of(self, lab, node):
+        with patch.dict(os.environ, {"CLAB_LABEL_CONTAINERLAB": lab, "CLAB_LABEL_CLAB_NODE_NAME": node}):
+            return launch.node_identity()
+
+    def test_fixed_per_lab_and_node(self):
+        self.assertEqual(self.of("a", "lb1"), self.of("a", "lb1"))
+        self.assertEqual(len({self.of("a", "lb1"), self.of("a", "lb2"), self.of("b", "lb1")}), 3)
+        self.assertRegex(self.of("a", "lb1")[1], r"^0c:00(:[0-9a-f]{2}){4}$")
+
+    def test_none_outside_containerlab(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(launch.node_identity())
+
+
+class Console:
+    """Echoes the command like a tty, then prints each queued (rc, output)."""
+
+    def __init__(self, *results):
+        self.results, self.sent, self.buf = list(results), [], ""
+
+    def write(self, data):
+        self.sent.append(data.decode())
+        rc, out = self.results.pop(0)
+        self.buf = f"{data.decode()}\r{out}\r\n##RC:{rc}:\r\n[root@bigip] # "
+
+    def expect(self, patterns, timeout=None):
+        m = re.search(patterns[0].decode(), self.buf)
+        return (0, m, self.buf.encode()) if m else (-1, None, self.buf.encode())
+
+
+class ApplyFromLauncher(unittest.TestCase):
+    def vm(self, console, provisioned=True):
+        vm = object.__new__(launch.F5BigIPVM)
+        vm.tn, vm.logger = console, logging.getLogger("t")
+        vm.has_startup_config, vm.console_provisioned = True, provisioned
+        marker = tempfile.mktemp()
+        p = patch.object(launch, "STARTUP_CONFIG_MARKER", marker)
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(lambda: os.path.exists(marker) and os.remove(marker))
+        return vm
+
+    def test_device_error_reaches_the_log_and_restart_does_not_retry(self):
+        con = Console((0, ""), (1, "01070356:3: Load balancing feature not licensed."))
+        vm = self.vm(con)
+        with self.assertLogs("t", "ERROR") as logs:
+            vm.apply_startup_config()
+        self.assertIn("(code 1): 01070356:3: Load balancing", logs.output[0])
+        vm.apply_startup_config()
+        self.assertEqual(len(con.sent), 2)
+
+    def test_copy_failure_is_tried_again_on_the_next_boot(self):
+        vm = self.vm(Console((32, "mount: failed"), (0, ""), (0, "")))
+        with self.assertLogs("t", "ERROR"):
+            vm.apply_startup_config()
+        with self.assertLogs("t", "INFO") as logs:
+            vm.apply_startup_config()
+        self.assertIn("Startup config applied", logs.output[-1])
+
+    def test_not_run_without_management(self):
+        con = Console()
+        with self.assertLogs("t", "ERROR"):
+            self.vm(con, provisioned=False).apply_startup_config()
+        self.assertEqual(con.sent, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2,6 +2,8 @@ VENDOR=F5
 NAME=BIGIP-VE
 IMAGE_FORMAT=qcow2
 IMAGE_GLOB=BIGIP*.qcow2
+# use the vrnetlab.py of the base image (see docker/Dockerfile)
+DONT_COPY_COMMON=1
 
 # Derive VERSION from the first matching qcow2, unless explicitly set.
 # Examples:

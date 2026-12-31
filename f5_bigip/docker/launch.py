@@ -2,18 +2,27 @@
 
 import argparse
 import datetime
+import hashlib
 import ipaddress
 import logging
 import os
+import shutil
 import signal
 import subprocess
 import sys
-import telnetlib
 import tempfile
 import textwrap
 import time
+import uuid
 
 import vrnetlab
+
+# containerlab binds <lab dir>/<node>/config to /config
+STARTUP_CONFIG_FILE = "/config/startup-config.cfg"
+APPLY_SCRIPT = "/apply-startup-config.sh"
+# written once the merge was tried on this disk; gone with the container on a redeploy
+STARTUP_CONFIG_MARKER = "/startup-config.tried"
+GUEST_STARTUP_DIR = "/shared/startup-config"
 
 
 def handle_SIGCHLD(signal, frame):
@@ -47,7 +56,25 @@ def env_int(name, default):
         return default
 
 
-def make_cidata_iso(seed_dir, mgmt_ipv4, mgmt_gw, hostname, admin_password, root_password):
+def node_identity():
+    """(uuid, mgmt MAC) derived from the lab and node name, or None outside containerlab.
+
+    F5 ties a license to the machine it was activated on, so a redeploy of the same
+    node must come back as the same machine.
+    """
+    lab = os.environ.get("CLAB_LABEL_CONTAINERLAB")
+    node = os.environ.get("CLAB_LABEL_CLAB_NODE_NAME")
+    if not lab or not node:
+        return None
+    seed = f"f5_bigip-ve/{lab}/{node}"
+    digest = hashlib.sha256(seed.encode()).hexdigest()
+    mac = "0c:00:" + ":".join(digest[i : i + 2] for i in range(0, 8, 2))
+    return str(uuid.uuid5(uuid.NAMESPACE_DNS, seed)), mac
+
+
+def make_cidata_iso(
+    seed_dir, mgmt_ipv4, mgmt_gw, hostname, admin_password, root_password, extra_files=()
+):
     """Build cloud-init seed ISO used for day0 config (mgmt IP/route + creds)."""
     default_user_data = textwrap.dedent(
         f"""\
@@ -139,6 +166,7 @@ def make_cidata_iso(seed_dir, mgmt_ipv4, mgmt_gw, hostname, admin_password, root
             "-rock",
             os.path.join(seed_dir, "user-data"),
             os.path.join(seed_dir, "meta-data"),
+            *extra_files,
         ]
     )
     return iso
@@ -180,6 +208,12 @@ class F5BigIPVM(vrnetlab.VM):
         self.root_password = root_password
         self.console_provisioned = False
 
+        identity = node_identity()
+        if identity:
+            if not os.environ.get("UUID"):
+                self.uuid = identity[0]
+            os.environ.setdefault("CLAB_MGMT_MAC", identity[1])
+
         self.mgmt_nic_type = "e1000"
         self.data_nic_type = "virtio-net-pci"
         self.nic_type = self.data_nic_type
@@ -200,6 +234,16 @@ class F5BigIPVM(vrnetlab.VM):
             self.logger.warning(f"Could not determine management addressing: {e}")
 
         seed_dir = tempfile.mkdtemp(prefix="bigip-seed-")
+        self.has_startup_config = (
+            os.path.isfile(STARTUP_CONFIG_FILE) and os.path.getsize(STARTUP_CONFIG_FILE) > 0
+        )
+        startup_files = []
+        if self.has_startup_config:
+            for src, name in (
+                (STARTUP_CONFIG_FILE, "startup-config.cfg"),
+                (APPLY_SCRIPT, "apply.sh"),
+            ):
+                startup_files.append(shutil.copy(src, os.path.join(seed_dir, name)))
         self.cidata_iso = make_cidata_iso(
             seed_dir,
             mgmt_ip,
@@ -207,6 +251,7 @@ class F5BigIPVM(vrnetlab.VM):
             hostname,
             admin_password,
             root_password,
+            startup_files,
         )
         self.qemu_args.extend(
             [
@@ -363,6 +408,46 @@ class F5BigIPVM(vrnetlab.VM):
         except Exception as e:
             self.logger.warning(f"Console mgmt provisioning failed: {e}")
 
+    def _console_run(self, cmd, timeout):
+        """Run a shell command on the console. Returns (exit code or None, output)."""
+        # the echoed command holds a literal $?, so only the output matches <digits>
+        self.tn.write((cmd + '; echo "##RC:$?:"\n').encode())
+        idx, match, buf = self._expect(self.tn, [rb"##RC:(\d+):"], timeout)
+        out = buf.decode(errors="ignore").replace("\r", "")
+        if idx != 0:
+            return None, out
+        return int(match.group(1)), out[: out.rfind("##RC:")].partition("\n")[2].strip()
+
+    def apply_startup_config(self):
+        """Merge /config/startup-config.cfg once per disk, after management and passwords are set."""
+        if not self.has_startup_config or os.path.exists(STARTUP_CONFIG_MARKER):
+            return
+        if not self.console_provisioned:
+            self.logger.error("STARTUP CONFIG NOT APPLIED: management was not provisioned")
+            return
+
+        d = GUEST_STARTUP_DIR
+        rc, out = self._console_run(
+            f"mkdir -p {d} /tmp/cidata && mount -o ro -L cidata /tmp/cidata"
+            f" && cp /tmp/cidata/startup-config.cfg /tmp/cidata/apply.sh {d}/"
+            f" && chmod 700 {d}/apply.sh && umount /tmp/cidata",
+            60,
+        )
+        if rc != 0:
+            self.logger.error("STARTUP CONFIG NOT APPLIED: copy to the device failed: %s", out)
+            return
+
+        with open(STARTUP_CONFIG_MARKER, "w"):
+            pass
+        rc, out = self._console_run(f"{d}/apply.sh", 600)
+        if rc == 0:
+            self.logger.info("Startup config applied")
+        elif rc is None:
+            self.logger.error("STARTUP CONFIG: no result from the device after 600s")
+        else:
+            self.logger.error("STARTUP CONFIG REJECTED by BIG-IP (code %s): %s", rc, out)
+            self.logger.error("Run it again on the device with: %s/apply.sh", d)
+
     def bootstrap_spin(self):
         if self.spins > 7200:
             self.logger.debug("Too many spins -> restart")
@@ -380,6 +465,10 @@ class F5BigIPVM(vrnetlab.VM):
                 self.configure_mgmt_via_console()
             except Exception as e:
                 self.logger.warning(f"Failed to auto-configure mgmt via console: {e}")
+            try:
+                self.apply_startup_config()
+            except Exception as e:
+                self.logger.error(f"STARTUP CONFIG NOT APPLIED: {e}")
             try:
                 self.tn.close()
             except Exception:
