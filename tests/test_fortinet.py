@@ -191,6 +191,18 @@ class FortiManager(unittest.TestCase):
         self.assertEqual(vm.run(cmds), [("set nonsense 5", "command parse error before 'nonsense'")])
         self.assertIn("New!12345", vm.tn.sent)
 
+    def test_a_restarted_qemu_gets_a_new_api_path_and_watch(self):
+        vm, old = self.vm([]), mock.Mock()
+        vm.password, vm.mgmt_address_ipv4, vm.adom_ca_watch = "x", "192.0.2.9/24", old
+        vm.open_api_path = mock.Mock(return_value=True)
+        with mock.patch.object(fmg.subprocess, "run", return_value=mock.Mock(returncode=0)), mock.patch.object(
+            fmg.subprocess, "Popen"
+        ) as popen:
+            vm.remove_adom_ca()
+        old.terminate.assert_called_once()
+        vm.open_api_path.assert_called_once()
+        self.assertIs(vm.adom_ca_watch, popen.return_value)
+
 
 class AdomCa(unittest.TestCase):
     def test_removes_the_ca_of_fortigate_adoms_and_looks_again(self):

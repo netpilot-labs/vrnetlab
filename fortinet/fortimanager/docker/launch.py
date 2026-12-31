@@ -262,6 +262,7 @@ class FortiManager_vm(vrnetlab.VM):
             return False
         for cmd in (
             f"ip netns delete {API_NETNS}",  # a restarted container still has its file
+            "ip link delete fmgapi0",
             f"ip netns add {API_NETNS}",
             f"ip link add fmgapi0 type veth peer name fmgapi1 netns {API_NETNS}",
             "ip link set fmgapi0 up",
@@ -279,7 +280,11 @@ class FortiManager_vm(vrnetlab.VM):
 
     def remove_adom_ca(self):
         """See adom_ca.py. Once before the node is ready, then in the background for ADOMs created later."""
-        if self.adom_ca_watch or not self.open_api_path():
+        if self.adom_ca_watch:  # QEMU was restarted, which made a new tap: start over
+            self.adom_ca_watch.terminate()
+            self.adom_ca_watch.wait()
+            self.adom_ca_watch = None
+        if not self.open_api_path():
             return
         cmd = ["ip", "netns", "exec", API_NETNS, "/adom_ca.py", self.mgmt_address_ipv4.split("/")[0]]
         env = {**os.environ, "FMG_PASSWORD": self.password}
