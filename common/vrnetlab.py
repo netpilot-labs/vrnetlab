@@ -117,6 +117,38 @@ def find_disk_image(directory: str = "/") -> str:
     return candidates[0]
 
 
+class Console(telnetlib.Telnet):
+    """The serial console. Telnet.expect() drops what it read when its timeout
+    ends, so a prompt that arrives in two pieces ("log" | "in: ") was never
+    matched and the launcher restarted a healthy VM. This one also matches
+    across the last read and the new one."""
+
+    TAIL = 1024
+
+    def __init__(self, *args, **kwargs):
+        self.unmatched = b""
+        super().__init__(*args, **kwargs)
+
+    def expect(self, list, timeout=None):
+        idx, match, new = super().expect(list, timeout)
+        tail, self.unmatched = self.unmatched, b""
+        if match:
+            return idx, match, new
+
+        text = tail + new
+        for i, pattern in enumerate(list):
+            for m in re.finditer(pattern, text):
+                # text of an earlier read alone was already judged
+                if m.end() > len(tail):
+                    # as Telnet does: what follows the match stays readable
+                    self.cookedq = text[m.end() :] + self.cookedq
+                    return i, m, text[len(tail) : m.end()]
+
+        self.unmatched = text[-self.TAIL :]
+        # only the new text: callers count silence by an empty read
+        return idx, match, new
+
+
 class VM:
     def __str__(self):
         return self.__class__.__name__
@@ -413,6 +445,9 @@ class VM:
         self.logger.info(f"Transparent mgmt interface: {mgmt_passthrough_coloured}")
 
         self.start_time = datetime.datetime.now()
+        # every boot gets its full time: a launcher that gave up on a silent
+        # boot kept its count over the limit and restarted the VM forever
+        self.spins = 0
 
         cmd = list(self.qemu_args)
 
@@ -488,7 +523,7 @@ class VM:
                 if self.use_scrapli:
                     self.scrapli_tn.open()
                 else:
-                    self.tn = telnetlib.Telnet("127.0.0.1", 5000 + self.num)
+                    self.tn = Console("127.0.0.1", 5000 + self.num)
                 break
             except:
                 self.logger.error(
