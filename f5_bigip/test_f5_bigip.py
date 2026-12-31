@@ -133,7 +133,8 @@ class LoginConsole:
             self.buf += "Password: "
         elif self.state == "password" and (self.user, line) == ("root", self.password):
             self.state = "shell"
-            self.buf += "[root@localhost] config # "
+            self.buf += "Last failed login: Thu Dec 31 09:31:53 PST 2026 on ttyS0\r\n"
+            self.buf += "Last login: Thu Dec 31 09:16:43 PST 2026 on ttyS0\r\n[root@localhost] config # "
         elif self.state == "password":
             self.state, self.failed = "login", True
             self.buf += "\r\nLogin incorrect\r\n\r\nlocalhost login: "

@@ -341,7 +341,8 @@ class F5BigIPVM(vrnetlab.VM):
                             b"New BIG-IP password:",
                             b"Retype new BIG-IP password:",
                             b"[>#] ",
-                            b"login: ",
+                            # not the "Last login: " and "Last failed login: " lines of a good login
+                            b"(?<!Last )(?<!Last failed )login: ",
                         ],
                         20,
                     )
