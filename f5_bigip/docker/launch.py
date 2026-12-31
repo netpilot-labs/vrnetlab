@@ -320,10 +320,14 @@ class F5BigIPVM(vrnetlab.VM):
                 pwd_candidates.append(new_password)
 
             logged_in = False
+            at_prompt = False
             for pwd in pwd_candidates:
-                # Kick the login prompt
-                tn.write(b"\n")
-                self._expect(tn, [b"login: ", b"localhost login:", b"bigip login:"], 10)
+                if not at_prompt:
+                    # Kick the login prompt. Not after a failed login: the empty line counts as a
+                    # user name there and the next password goes to the wrong prompt.
+                    tn.write(b"\n")
+                    self._expect(tn, [b"login: ", b"localhost login:", b"bigip login:"], 10)
+                at_prompt = False
                 tn.write(b"root\n")
                 self._expect(tn, [b"Password:"], 20)
                 tn.write((pwd + "\n").encode())
@@ -360,6 +364,7 @@ class F5BigIPVM(vrnetlab.VM):
                         self.logger.warning(
                             "Console provisioning: login prompt reappeared; trying next password candidate"
                         )
+                        at_prompt = True
                         break
                     else:
                         self.logger.warning("Console provisioning timed out waiting for prompts")

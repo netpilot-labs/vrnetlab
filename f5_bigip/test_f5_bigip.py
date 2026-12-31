@@ -116,6 +116,52 @@ class Console:
         return (0, m, self.buf.encode()) if m else (-1, None, self.buf.encode())
 
 
+class LoginConsole:
+    """A restarted device: root's password is no longer the factory one. Like login(1), an empty
+    line after a failed login is taken as a user name."""
+
+    def __init__(self, password):
+        self.password, self.state, self.user, self.failed = password, "login", None, False
+        self.buf, self.commands = "", []
+
+    def write(self, data):
+        line = data.decode().rstrip("\n")
+        if self.state == "login" and not line and not self.failed:
+            self.buf += "localhost login: "
+        elif self.state == "login":
+            self.user, self.state = line, "password"
+            self.buf += "Password: "
+        elif self.state == "password" and (self.user, line) == ("root", self.password):
+            self.state = "shell"
+            self.buf += "[root@localhost] config # "
+        elif self.state == "password":
+            self.state, self.failed = "login", True
+            self.buf += "\r\nLogin incorrect\r\n\r\nlocalhost login: "
+        else:
+            self.commands.append(line)
+            self.buf += "running\r\n[root@localhost] config # "
+
+    def expect(self, patterns, timeout=None):
+        found = [(m.start(), i, m) for i, p in enumerate(patterns) if (m := re.search(p.decode(), self.buf))]
+        if not found:
+            return -1, None, self.buf.encode()
+        _, i, m = min(found, key=lambda f: f[:2])
+        out, self.buf = self.buf[: m.end()], self.buf[m.end() :]
+        return i, m, out.encode()
+
+
+class ConsoleLogin(unittest.TestCase):
+    def test_restart_logs_in_with_the_changed_password(self):
+        vm = object.__new__(launch.F5BigIPVM)
+        vm.tn, vm.logger, vm.console_provisioned = LoginConsole("Labl@b!234"), logging.getLogger("t"), False
+        vm.mgmt_address_ipv4, vm.mgmt_gw_ipv4 = "172.20.20.2/24", "172.20.20.1"
+        vm.admin_password, vm.root_password = "Labl@b!234", "default"
+        with self.assertLogs("t", "INFO"):
+            vm.configure_mgmt_via_console()
+        self.assertTrue(vm.console_provisioned)
+        self.assertIn("tmsh -c 'modify auth user admin password Labl@b!234 shell tmsh'", vm.tn.commands)
+
+
 class ApplyFromLauncher(unittest.TestCase):
     def vm(self, console, provisioned=True):
         vm = object.__new__(launch.F5BigIPVM)
