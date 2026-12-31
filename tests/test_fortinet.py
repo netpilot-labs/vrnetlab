@@ -288,6 +288,16 @@ class FortiManager(unittest.TestCase):
         self.assertEqual(vm.run(cmds), [("set nonsense 5", "command parse error before 'nonsense'")])
         self.assertIn("New!12345", vm.tn.sent)
 
+    def test_the_management_routes_come_after_every_route_of_the_user(self):
+        vm = self.vm([])
+        vm.hostname, vm.mgmt_address_ipv4, vm.mgmt_gw_ipv4 = "fm", "172.20.20.3/24", "172.20.20.1"
+        cmds = vm.platform_config()
+        routes = cmds[cmds.index("config system route") + 1 :]
+        routes = routes[: routes.index("end")]
+        self.assertEqual([r for r in routes if r.startswith("edit")], ["edit 65535", "edit 65534"])
+        # the API client is reached through port1 whatever the user's default route is
+        self.assertIn(f"set dst {fmg.API_CLIENT}/32", routes[routes.index("edit 65534") :])
+
     def test_a_restarted_qemu_gets_a_new_api_path_and_watch(self):
         vm, old = self.vm([]), mock.Mock()
         vm.password, vm.mgmt_address_ipv4, vm.adom_ca_watch = "x", "192.0.2.9/24", old

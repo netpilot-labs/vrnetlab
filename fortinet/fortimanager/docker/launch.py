@@ -25,6 +25,10 @@ DEFAULT_PASSWORD = "Fortinet!1234"
 LAB_CA = "NetPilotLabCA"
 API_NETNS = "fmgapi"
 API_CLIENT = "192.0.2.2"
+# A route's number is also its priority, the lowest wins. Last, so that they never take a number a user's
+# config uses and a user's default route wins over the one of port1; the API client keeps its own way back.
+MGMT_ROUTE = 65535
+API_ROUTE = 65534
 
 
 def handle_SIGCHLD(_signal, _frame):
@@ -225,7 +229,12 @@ class FortiManager_vm(vrnetlab.VM):
             "set allowaccess ping https ssh http",
             "end",
             "config system route",
-            "edit 1",
+            f"edit {MGMT_ROUTE}",
+            "set device port1",
+            f"set gateway {self.mgmt_gw_ipv4}",
+            "next",
+            f"edit {API_ROUTE}",
+            f"set dst {API_CLIENT}/32",
             "set device port1",
             f"set gateway {self.mgmt_gw_ipv4}",
             "end",

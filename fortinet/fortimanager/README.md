@@ -39,6 +39,9 @@ and what FortiManager needs to manage evaluation FortiGates:
 - `<adom>_CA3` is deleted from each ADOM, from new ones within seconds (`adom_ca.py`): an evaluation FortiGate refuses
   it. This uses the `admin` password the node was deployed with; if it is changed, ADOMs created later keep the CA.
 
+Its two routes are numbers 65534 and 65535. FortiManager prefers the lowest number, so a default route of your own wins
+over the one of `port1`.
+
 A FortiGate is added by its management address. An evaluation FortiGate holds 3 policies. One licensed after it was
 deployed has a new serial number and Fortinet's own certificate: run `unset local-cert` in its `config system
 central-management`.
