@@ -219,7 +219,7 @@ class AdomCa(unittest.TestCase):
 
 class ConfigFile(unittest.TestCase):
     def test_comments_are_dropped_and_a_value_over_lines_is_one_command(self):
-        text = '#conf\n\nconfig x\n    set a "one \\" quote"\n    set b "l1\n  # l2\nl3"\nend\n'
+        text = '#conf\n\nset old-password ENC a+b=\nconfig x\n    set a "one \\" quote"\n    set b "l1\n  # l2\nl3"\nend\n'
         self.assertEqual(
             fmg.commands(text), ["config x", 'set a "one \\" quote"', 'set b "l1\n  # l2\nl3"', "end"]
         )

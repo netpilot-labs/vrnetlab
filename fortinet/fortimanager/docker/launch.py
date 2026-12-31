@@ -66,10 +66,13 @@ REJECTED = re.compile(
 
 
 def commands(text):
-    """The commands of a config file: comments and empty lines dropped, a quoted value that spans lines kept whole."""
+    """The commands of a config file: comments and empty lines dropped, a quoted value that spans lines kept whole.
+    "set old-password" too: FortiManager prints it in a saved config and refuses it."""
     res, pending = [], None
     for line in text.splitlines():
         if pending is None and (not line.strip() or line.lstrip().startswith("#")):
+            continue
+        if pending is None and line.split()[:2] == ["set", "old-password"]:
             continue
         cmd = line.strip() if pending is None else f"{pending}\n{line}"
         if len(re.findall(r'(?<!\\)"', cmd)) % 2:
@@ -201,15 +204,19 @@ class FortiManager_vm(vrnetlab.VM):
         if not os.path.exists(STARTUP_CONFIG_TRIED):
             with open(STARTUP_CONFIG_TRIED, "a"):
                 pass
+            # a saved config names the CA before it defines it, and the block that does is refused whole
+            self.run(self.lab_ca_config())
             self.startup_config()
         # after the startup config: a saved one carries the address of the lab it was saved in
-        for cmd, out in self.run(self.platform_config()):
+        for cmd, out in self.run(self.lab_ca_config() + self.platform_config()):
             self.logger.error(f"FortiManager REFUSED {cmd!r}: {out}")
+
+    def lab_ca_config(self):
+        with open(lab_fgfm.CA_CERT) as f:
+            return ["config system certificate ca", f"edit {LAB_CA}", f'set ca "{f.read().strip()}"', "end"]
 
     def platform_config(self):
         address = ipaddress.ip_interface(self.mgmt_address_ipv4)
-        with open(lab_fgfm.CA_CERT) as f:
-            ca = f.read().strip()
         return [
             "config system interface",
             "edit port1",
@@ -221,10 +228,6 @@ class FortiManager_vm(vrnetlab.VM):
             "edit 1",
             "set device port1",
             f"set gateway {self.mgmt_gw_ipv4}",
-            "end",
-            "config system certificate ca",
-            f"edit {LAB_CA}",
-            f'set ca "{ca}"',
             "end",
             "config system global",
             f"set hostname {self.hostname}",
@@ -280,7 +283,8 @@ class FortiManager_vm(vrnetlab.VM):
             return
         cmd = ["ip", "netns", "exec", API_NETNS, "/adom_ca.py", self.mgmt_address_ipv4.split("/")[0]]
         env = {**os.environ, "FMG_PASSWORD": self.password}
-        subprocess.run([*cmd, "--once"], env=env)
+        if subprocess.run([*cmd, "--once"], env=env).returncode:
+            self.logger.error("The CA in the ADOMs was not removed: policy installs to evaluation FortiGates will fail")
         self.adom_ca_watch = subprocess.Popen(cmd, env=env)
 
     def startup_config(self):
