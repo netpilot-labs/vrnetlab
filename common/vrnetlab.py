@@ -578,6 +578,8 @@ class VM:
         ip -6 addr flush $TAP_IF
 
         # create tc eth<->tap redirect rules
+        # the interface outlives QEMU: drop the rules of an earlier start, they point at a deleted tap
+        tc qdisc del dev {INTF_PREFIX}$INDEX clsact 2>/dev/null
         tc qdisc add dev {INTF_PREFIX}$INDEX clsact
         tc filter add dev {INTF_PREFIX}$INDEX ingress flower action mirred egress redirect dev tap$INDEX
 
@@ -603,6 +605,8 @@ class VM:
 
         # create tc eth<->tap redirect rules
 
+        # the interface outlives QEMU: drop the rules of an earlier start, they point at a deleted tap
+        tc qdisc del dev {MGMT_INTF} clsact 2>/dev/null
         tc qdisc add dev {MGMT_INTF} clsact
         # exception for TCP ports 5000-5007
         tc filter add dev {MGMT_INTF} ingress prio 1 protocol ip flower ip_proto tcp dst_port 5000-5007 action pass

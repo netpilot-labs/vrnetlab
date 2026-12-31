@@ -937,6 +937,8 @@ class SROS_vm(vrnetlab.VM):
 
         # create tc eth<->tap redirect rules
 
+        # the interface outlives QEMU: drop the rules of an earlier start, they point at a deleted tap
+        tc qdisc del dev eth0 clsact 2>/dev/null
         tc qdisc add dev eth0 clsact
         # exception for TCP ports 5000-5007
         tc filter add dev eth0 ingress prio 1 protocol ip flower ip_proto tcp dst_port 5000-5007 action pass
@@ -961,6 +963,7 @@ class SROS_vm(vrnetlab.VM):
         tc filter add dev tap0 ingress flower action mirred egress redirect dev eth0
 
         # redirect tftp traffic coming from ns to the mgmt address of the sros VM
+        tc qdisc del dev RA clsact 2>/dev/null
         tc qdisc add dev RA clsact
             tc filter add dev RA ingress protocol ip prio 1	\
 	        flower ip_proto udp src_port 69 dst_ip {MGMT_IP_ADDRESS} 	\
