@@ -10,6 +10,7 @@ import telnetlib
 import time
 import uuid
 
+import lab_fgfm
 import vrnetlab
 
 
@@ -64,6 +65,11 @@ class FortiOS_vm(vrnetlab.VM):
         self.qemu_args.extend(["-uuid", os.getenv("FORTIGATE_UUID") or str(uuid.uuid4())])
         self.spins = 0
         self.running = None
+        # FGFM, so that a FortiManager can add the FortiGate by its address
+        self.mgmt_tcp_ports = [*self.mgmt_tcp_ports, 541]
+        self.lab_has_fortimanager = lab_fgfm.listen()
+        self.fgfm_ready = False
+        self.fgfm_next_try = 0
 
         # set up the extra empty disk image
         # for fortigate logs
@@ -126,6 +132,7 @@ class FortiOS_vm(vrnetlab.VM):
                 self.startup_config()
                 self.running = True
                 self.tn.close()
+                self.work_fgfm()
                 startup_time = datetime.datetime.now() - self.start_time
                 self.logger.info(f"Startup complete in {startup_time}")
                 return
@@ -152,6 +159,77 @@ class FortiOS_vm(vrnetlab.VM):
                 self.spins = 0
 
         self.spins += 1
+
+    def work(self):
+        super().work()
+        if self.running:
+            self.work_fgfm()
+
+    def work_fgfm(self):
+        """Once the lab has a FortiManager: make this FortiGate one it can manage (lab_fgfm.py)."""
+        if self.fgfm_ready or not self.lab_has_fortimanager.is_set() or time.time() < self.fgfm_next_try:
+            return
+        try:
+            self.tn = vrnetlab.Console("127.0.0.1", 5000 + self.num, 5)
+            self.fgfm_ready = self.enable_fgfm()
+        except (OSError, EOFError) as e:
+            self.logger.warning(f"Console not available to set up FortiManager access: {e}")
+        finally:
+            self.tn.close()
+        # a refused login must not lock the admin out
+        self.fgfm_next_try = time.time() + 120
+
+    CLI_PROMPT = rb"(?m)^\r?[\w.-]+ (\([^)\r\n]+\) )?# $"
+
+    def cli(self, cmd):
+        """Run one command (a quoted value may span lines), return what the console printed."""
+        self.tn.read_very_eager()  # what a command before this one still printed
+        self.tn.unmatched = b""
+        self.tn.write(cmd.replace("\n", "\r").encode() + b"\r")
+        out = b""
+        while True:
+            idx, _, res = self.tn.expect([self.CLI_PROMPT, b"--More--"], 20)
+            out += res
+            if idx != 1:
+                return out.decode(errors="replace")
+            self.tn.write(b" ")
+
+    def console_login(self):
+        self.tn.write(b"\r")
+        for _ in range(4):
+            idx, _, _ = self.tn.expect([self.CLI_PROMPT, rb"(?<!Last )login: ", b"Password: "], 10)
+            if idx == 0:
+                return True
+            self.tn.write({1: self.username, 2: self.password}.get(idx, "").encode() + b"\r")
+        return False
+
+    def enable_fgfm(self):
+        """True when nothing is left to do."""
+        if not self.console_login():
+            self.logger.error("FortiManager access not set up: the console refused the admin login")
+            return False
+        serial = re.search(r"Serial-Number: (\S+)", self.cli("get system status"))
+        if not serial:
+            self.logger.error("FortiManager access not set up: no serial number read")
+            return False
+        for line in ("config system interface", "edit port1", "append allowaccess fgfm", "end"):
+            self.cli(line)
+        # a licensed FortiGate has a certificate from Fortinet that names its serial number
+        if serial[1].startswith("FGVMEV"):
+            key, cert = lab_fgfm.issue(serial[1])
+            for line in (
+                "config vpn certificate local",
+                "edit fgfm",
+                f'set private-key "{key}"',
+                f'set certificate "{cert}"',
+                "end",
+                "config system central-management",
+                "set local-cert fgfm",
+                "end",
+            ):
+                self.cli(line)
+        self.logger.info(f"FortiManager can manage this FortiGate ({serial[1]})")
+        return True
 
     def startup_config(self):
         """Load user config from /config/startup-config.cfg.
