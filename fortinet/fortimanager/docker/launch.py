@@ -94,7 +94,7 @@ class FortiManager_vm(vrnetlab.VM):
             username,
             password,
             disk_image=vrnetlab.find_disk_image("/"),
-            ram=16384,
+            ram=8192,
             smp="4",
             driveif="virtio",
             provision_pci_bus=False,

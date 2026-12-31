@@ -11,6 +11,7 @@ Unzip Fortinet's KVM "New deployment" file (`FMG_VM64_KVM-v7.6.9...out.kvm.zip`)
 containerlab has no FortiManager kind: use `generic_vm`. The user is `admin`. The password is `PASSWORD` when it meets
 FortiManager's policy (8 characters, upper and lower case, a digit, a special character), else `Fortinet!1234`.
 `port1` is the management interface and has the container's address; `eth1` is `port2`, and so on.
+The VM gets 8 GB of memory and 4 vCPUs, enough for a lab; set `QEMU_MEMORY` (MB) for more.
 
 ```yaml
 topology:
